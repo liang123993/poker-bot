@@ -1,15 +1,15 @@
 """
 Poker Buy-In Tracker Discord Bot
 --------------------------------
-Tracks buy-ins per player per server. Works in channels AND threads.
+Tracks buy-ins per player per CHANNEL/THREAD (each chat = separate game).
 
 Commands (prefix = !):
-  !buyin <name> <amount>   Add a buy-in for a player
-  !total <name>            Show one player's buy-ins as "25 + 25 = 50"
-  !all                     Show all players' buy-ins for this server
-  !undo <name>             Remove the most recent buy-in for a player
-  !remove <name> <amount>  Remove a specific buy-in amount for a player
-  !reset <name>            Clear one player's history (omit name to clear everyone)
+  !buyin <n> <amount>              Add a buy-in for a player
+  !total <n>                       Show one player's buy-ins as "25 + 25 = 50"
+  !all                                Show all players' buy-ins for this game
+  !undo <n>                        Remove the most recent buy-in for a player
+  !remove <n> <amount> <reason>    Remove a specific buy-in with a reason
+  !reset <n>                       Clear one player (omit name to clear game)
 """
 
 import json
@@ -20,18 +20,17 @@ import discord
 from discord.ext import commands
 
 # ---- Config ----
-TOKEN = os.getenv("DISCORD_TOKEN")  # set this in your environment
+TOKEN = os.getenv("DISCORD_TOKEN")
 DATA_FILE = Path(__file__).parent / "buyins.json"
 PREFIX = "!"
 
-# ---- Intents (message_content is required for prefix commands) ----
 intents = discord.Intents.default()
 intents.message_content = True
 
 bot = commands.Bot(command_prefix=PREFIX, intents=intents, help_command=None)
 
 # ---- Storage ----
-# { guild_id: { lowercased_name: {"display_name": str, "amounts": [float, ...]} } }
+# { channel_id: { lowercased_name: {"display_name": str, "amounts": [float, ...]} } }
 def load_data() -> dict:
     if DATA_FILE.exists():
         with open(DATA_FILE, "r") as f:
@@ -44,12 +43,11 @@ def save_data(data: dict) -> None:
 
 buyins = load_data()
 
-def guild_key(ctx) -> str:
-    # Threads share the parent guild, so this works in both channels and threads
-    return str(ctx.guild.id) if ctx.guild else "dm"
+def game_key(ctx) -> str:
+    # Use channel/thread ID so each chat is a separate game
+    return str(ctx.channel.id)
 
 def fmt_amount(x: float) -> str:
-    # Clean formatting: 25 instead of 25.0, but keep decimals when needed
     return f"{x:g}"
 
 def format_player_line(display_name: str, amounts: list) -> str:
@@ -63,7 +61,7 @@ def format_player_line(display_name: str, amounts: list) -> str:
 @bot.event
 async def on_ready():
     print(f"Logged in as {bot.user} (id: {bot.user.id})")
-    print(f"Tracking buy-ins in {len(buyins)} server(s)")
+    print(f"Tracking buy-ins in {len(buyins)} game(s)")
 
 # ---- Commands ----
 @bot.command(name="buyin")
@@ -73,7 +71,7 @@ async def buyin(ctx, name: str, amount: float):
         await ctx.send("Amount must be greater than 0.")
         return
 
-    gid = guild_key(ctx)
+    gid = game_key(ctx)
     buyins.setdefault(gid, {})
     key = name.lower()
     if key not in buyins[gid]:
@@ -87,24 +85,23 @@ async def buyin(ctx, name: str, amount: float):
 @bot.command(name="total")
 async def total(ctx, name: str):
     """Show a player's buy-ins. Usage: !total John"""
-    gid = guild_key(ctx)
+    gid = game_key(ctx)
     key = name.lower()
     if gid not in buyins or key not in buyins[gid]:
-        await ctx.send(f"No buy-ins recorded for **{name}**.")
+        await ctx.send(f"No buy-ins recorded for **{name}** in this game.")
         return
     data = buyins[gid][key]
     await ctx.send(format_player_line(data["display_name"], data["amounts"]))
 
 @bot.command(name="all")
 async def all_totals(ctx):
-    """Show every player's buy-ins for this server. Usage: !all"""
-    gid = guild_key(ctx)
+    """Show every player's buy-ins for this game. Usage: !all"""
+    gid = game_key(ctx)
     if gid not in buyins or not buyins[gid]:
-        await ctx.send("No buy-ins recorded yet.")
+        await ctx.send("No buy-ins recorded in this game yet.")
         return
 
-    lines = ["**All buy-ins:**"]
-    # Sort by total descending
+    lines = ["**All buy-ins (this game):**"]
     sorted_players = sorted(
         buyins[gid].values(),
         key=lambda d: sum(d["amounts"]),
@@ -120,7 +117,7 @@ async def all_totals(ctx):
 @bot.command(name="undo")
 async def undo(ctx, name: str):
     """Remove the most recent buy-in. Usage: !undo John"""
-    gid = guild_key(ctx)
+    gid = game_key(ctx)
     key = name.lower()
     if gid not in buyins or key not in buyins[gid] or not buyins[gid][key]["amounts"]:
         await ctx.send(f"Nothing to undo for **{name}**.")
@@ -134,12 +131,12 @@ async def undo(ctx, name: str):
     )
 
 @bot.command(name="remove")
-async def remove(ctx, name: str, amount: float):
-    """Remove one specific buy-in amount. Usage: !remove John 25"""
-    gid = guild_key(ctx)
+async def remove(ctx, name: str, amount: float, *, reason: str):
+    """Remove a specific buy-in with a reason. Usage: !remove John 25 typo"""
+    gid = game_key(ctx)
     key = name.lower()
     if gid not in buyins or key not in buyins[gid]:
-        await ctx.send(f"No buy-ins recorded for **{name}**.")
+        await ctx.send(f"No buy-ins recorded for **{name}** in this game.")
         return
     amounts = buyins[gid][key]["amounts"]
     if amount not in amounts:
@@ -149,42 +146,43 @@ async def remove(ctx, name: str, amount: float):
     save_data(buyins)
     data = buyins[gid][key]
     await ctx.send(
-        f"Removed a buy-in of {fmt_amount(amount)} from **{data['display_name']}**.\n"
+        f"Removed a buy-in of {fmt_amount(amount)} from **{data['display_name']}** "
+        f"— reason: *{reason}*\n"
         + format_player_line(data["display_name"], data["amounts"])
     )
 
 @bot.command(name="reset")
 async def reset(ctx, name: str = None):
-    """Clear a player (or everyone if no name given). Usage: !reset [John]"""
-    gid = guild_key(ctx)
+    """Clear a player (or everyone in this game if no name). Usage: !reset [John]"""
+    gid = game_key(ctx)
     if gid not in buyins or not buyins[gid]:
-        await ctx.send("Nothing to reset.")
+        await ctx.send("Nothing to reset in this game.")
         return
 
     if name is None:
         buyins[gid] = {}
         save_data(buyins)
-        await ctx.send("Cleared all buy-ins for this server.")
+        await ctx.send("Cleared all buy-ins for this game.")
         return
 
     key = name.lower()
     if key in buyins[gid]:
         del buyins[gid][key]
         save_data(buyins)
-        await ctx.send(f"Cleared buy-ins for **{name}**.")
+        await ctx.send(f"Cleared buy-ins for **{name}** in this game.")
     else:
-        await ctx.send(f"No buy-ins found for **{name}**.")
+        await ctx.send(f"No buy-ins found for **{name}** in this game.")
 
 @bot.command(name="help")
 async def help_cmd(ctx):
     await ctx.send(
-        "**Poker Buy-In Bot**\n"
-        "`!buyin <name> <amount>` — add a buy-in\n"
-        "`!total <name>` — show a player's buy-ins\n"
-        "`!all` — show everyone's buy-ins\n"
-        "`!undo <name>` — remove the most recent buy-in\n"
-        "`!remove <name> <amount>` — remove a specific buy-in\n"
-        "`!reset [name]` — clear a player (or everyone)"
+        "**Poker Buy-In Bot** (each chat/thread = separate game)\n"
+        "`!buyin <n> <amount>` — add a buy-in\n"
+        "`!total <n>` — show a player's buy-ins\n"
+        "`!all` — show everyone's buy-ins for this game\n"
+        "`!undo <n>` — remove the most recent buy-in\n"
+        "`!remove <n> <amount> <reason>` — remove a specific buy-in with a reason\n"
+        "`!reset [name]` — clear a player (or the whole game)"
     )
 
 # ---- Error handling ----
@@ -195,7 +193,7 @@ async def on_command_error(ctx, error):
     elif isinstance(error, commands.BadArgument):
         await ctx.send("Bad argument — amounts must be numbers. Example: `!buyin John 25`")
     elif isinstance(error, commands.CommandNotFound):
-        pass  # ignore unknown commands
+        pass
     else:
         await ctx.send(f"Error: {error}")
         raise error
